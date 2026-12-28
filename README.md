@@ -12,6 +12,7 @@ A multi-agent travel planner built with **LangGraph**, **FastAPI** and the **Mod
 | **Human-in-the-loop (HITL)** | The graph pauses with LangGraph `interrupt()`. The user approves or requests changes, up to **3 revision rounds**. |
 | **MCP tool integration** | Tavily (remote), AviationStack (local stdio) and a custom weather server (local stdio) via `langchain-mcp-adapters`. |
 | **Durable state** | `PostgresSaver` stores each thread, so a paused plan can resume across requests. |
+| **Accounts and history** | Sign up, log in, and reopen or continue your own past trips. Each user sees only their own. |
 | **Token-budget control** | Tool outputs are clipped before prompting to stay within Groq's per-request token limit. |
 | **Graceful degradation** | If an MCP tool fails, the agent falls back to clearly labelled general guidance instead of failing the run. |
 
@@ -129,6 +130,7 @@ A `stdio` server is a local process the app starts itself. It still fetches its 
 ```text
 voyage-ai/
 ├── app.py                        # FastAPI app and HTTP endpoints
+├── database.py                   # Shared connection pool and account/history tables
 ├── config.py                     # Env/SSL setup, model name, limits, agent order
 ├── llm.py                        # Shared Groq model and JSON/text helpers
 ├── state.py                      # TravelState (shared LangGraph state)
@@ -149,8 +151,12 @@ voyage-ai/
 │   ├── routing.py                # Conditional edge functions
 │   ├── graph.py                  # Graph assembly and compile
 │   └── persistence.py            # PostgreSQL checkpointer
+├── routes/auth.py                # Sign-up, login, logout and the login check
 ├── services/
-│   └── travel_service.py         # Start/resume runs and shape API responses
+│   ├── auth_service.py           # Passwords, sessions, login limit
+│   ├── conversation_service.py   # Who owns which thread, and its status
+│   └── travel_service.py         # Start/resume/load trips and shape API responses
+├── tests/                        # Accounts, ownership, history and failure tests
 ├── templates/index.html          # Web UI
 ├── static/                       # script.js and style.css
 ├── tools/                        # Legacy REST helpers (not in the active path)
@@ -165,7 +171,8 @@ voyage-ai/
 - Python 3.10+, FastAPI, Uvicorn, Pydantic, Jinja2
 - LangGraph, LangChain, `langchain-groq`
 - Groq LLM, default `openai/gpt-oss-120b`
-- PostgreSQL with Psycopg and `langgraph-checkpoint-postgres`
+- PostgreSQL with Psycopg (pooled) and `langgraph-checkpoint-postgres`
+- `argon2-cffi` for password hashing, DOMPurify for cleaning AI output
 - MCP via `langchain-mcp-adapters`
 - HTML, CSS and vanilla JavaScript frontend
 
@@ -204,6 +211,16 @@ python app.py
 
 Open <http://127.0.0.1:8000>.
 
+## Run the tests
+
+They use a pretend LLM and pretend tools, so no API keys are needed, but they need a PostgreSQL database that holds nothing important.
+
+```bash
+# macOS/Linux: export TEST_DATABASE_URL="..."
+$env:TEST_DATABASE_URL = "postgresql://user:password@localhost:5432/voyage_test?sslmode=disable"
+python -m unittest discover -s tests -t .
+```
+
 ## Run with Docker
 
 ```bash
@@ -218,9 +235,15 @@ The image runs as a non-root user and has a health check on `/health`. `.dockeri
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/` | Web UI |
+| POST | `/api/auth/signup`, `/api/auth/login`, `/api/auth/logout` | Accounts. Login sets a session cookie. |
+| GET | `/api/auth/me` | The logged-in user. |
+| GET | `/api/conversations` | Your trips, newest first. |
+| GET | `/api/conversations/{thread_id}` | Reopen one of your trips. |
 | POST | `/api/travel` | Start a plan. Pauses for approval. |
 | POST | `/api/travel/approve` | Approve, or reject with feedback. |
 | GET | `/health` | Liveness check. Does not test the database or providers. |
+
+The travel and conversation routes need a login (401 without one). Another user's trip gives the same 404 as one that doesn't exist.
 
 ### `POST /api/travel`
 
@@ -228,7 +251,7 @@ The image runs as a non-root user and has a health check on `/health`. `.dockeri
 { "message": "Plan a 5-day trip to Tokyo from Dhaka under 2 lakhs" }
 ```
 
-Omit `thread_id` to start a new thread. The response includes:
+The server creates the `thread_id`. The response includes:
 
 | Field | Meaning |
 |---|---|
@@ -245,28 +268,38 @@ Omit `thread_id` to start a new thread. The response includes:
 ### `POST /api/travel/approve`
 
 ```json
-{ "thread_id": "user_...", "approved": false, "feedback": "Add more museums" }
+{ "thread_id": "trip_...", "approved": false, "feedback": "Add more museums" }
 ```
 
 Rejecting requires non-empty `feedback`. Once `max_revisions` is reached, the next response finalizes the plan.
 
 ```bash
-curl -X POST http://127.0.0.1:8000/api/travel \
+# Log in once; cookies.txt keeps the session.
+curl -c cookies.txt -X POST http://127.0.0.1:8000/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"you@example.com","password":"your password"}'
+
+curl -b cookies.txt -X POST http://127.0.0.1:8000/api/travel \
   -H "Content-Type: application/json" \
   -d '{"message":"Plan a 3 day Paris trip from London under 800 GBP"}'
 ```
 
 ## Design notes
 
-- **One thread per plan.** Each request gets a new `thread_id`. There are no user accounts or conversation history yet.
+- **One thread per plan.** Each request gets a new `thread_id`, and `voyage_conversations` records who owns it.
+- **History comes from the checkpoints.** The plan itself is never stored twice: reopening a trip reads LangGraph's saved state.
+- **Sessions, not JWTs.** The cookie holds a random token and the database only its hash, so logging out works immediately.
+- **One review at a time.** A single `UPDATE ... WHERE status = 'awaiting_approval'` lets only one of two simultaneous clicks through.
 - **Fail open on the guardrail and supervisor.** A model or JSON error falls back to allowing the request and running the full workflow, so a formatting hiccup does not break planning.
 - **Clipping.** Prompts truncate each tool output (`CLIP_LIMITS` in `config.py`) to stay under Groq's free-tier limit of 8000 tokens per request.
 - **`interrupt()` is never wrapped in try/except,** because LangGraph uses an exception internally to pause the graph.
 
 ## Limitations and roadmap
 
-- No automated tests yet. Routing, `clip` and `as_text` are good first candidates.
-- No user identity or saved conversation list.
+- Tests cover accounts, ownership, history and failed runs. The prompts and real providers aren't tested.
+- No email verification or password reset.
+- The login limit is per email, so someone could lock another person's login for 15 minutes. There is no limit per IP address or on the number of plans.
+- Trips made before accounts existed have no owner and don't appear in any history.
 - LLM output is unverified. Check prices and availability with the providers before booking.
 - Provider quotas, outages and rate limits can affect results.
 

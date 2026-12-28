@@ -1,14 +1,25 @@
-﻿from pathlib import Path
+﻿from contextlib import asynccontextmanager
+from pathlib import Path
 import traceback
 
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
-from services.travel_service import run_travel_agent, resume_travel_agent
+from database import create_tables, pool
+from routes.auth import CurrentUser, router as auth_router
+from services import conversation_service
+from services.auth_service import AuthError
+from services.travel_service import (
+    ConversationError,
+    load_travel_plan,
+    resume_travel_agent,
+    run_travel_agent,
+)
 
 # This is kept from the original project to allow the existing synchronous
 # agent functions to call async MCP helpers inside FastAPI.
@@ -19,6 +30,13 @@ nest_asyncio.apply()
 BASE_DIR = Path(__file__).resolve().parent
 
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    create_tables()
+    yield
+    pool.close()
+
+
 # this is my fast api server
 app = FastAPI(
     title="Voyage AI",
@@ -26,8 +44,11 @@ app = FastAPI(
         "LangGraph Multi-Agent Travel Planner with Supervisor, Guardrails, "
         "Human-in-the-Loop, and FastAPI Frontend"
     ),
-    version="2.0.0",
+    version="2.1.0",
+    lifespan=lifespan,
 )
+
+app.include_router(auth_router)
 
 app.mount(
     "/static",
@@ -38,9 +59,32 @@ app.mount(
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
 
+def _error(status_code: int, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"success": False, "error": message},
+    )
+
+
+@app.exception_handler(AuthError)
+@app.exception_handler(ConversationError)
+async def handle_known_error(_request: Request, exc: AuthError | ConversationError):
+    return _error(exc.status_code, exc.message)
+
+
+@app.exception_handler(HTTPException)
+async def handle_http_error(_request: Request, exc: HTTPException):
+    return _error(exc.status_code, str(exc.detail))
+
+
+@app.exception_handler(RequestValidationError)
+async def handle_bad_request(_request: Request, _exc: RequestValidationError):
+    # FastAPI's default answer repeats the input, which may hold a password.
+    return _error(422, "The request is missing a field or has a wrong value.")
+
+
 class TravelRequest(BaseModel):
     message: str
-    thread_id: str | None = None
 
 
 class ApprovalRequest(BaseModel):
@@ -63,8 +107,10 @@ async def home(request: Request):
     )
 
 
+# These are plain "def" on purpose: FastAPI runs them in worker threads, so a
+# plan that takes a minute doesn't stop other users from logging in.
 @app.post("/api/travel")
-async def travel_planner(request_data: TravelRequest):
+def travel_planner(request_data: TravelRequest, user: CurrentUser):
     try:
         user_message = request_data.message.strip()
 
@@ -79,7 +125,7 @@ async def travel_planner(request_data: TravelRequest):
 
         result = run_travel_agent(
             user_input=user_message,
-            thread_id=request_data.thread_id,
+            user_id=user["id"],
         )
 
         return JSONResponse(
@@ -103,7 +149,7 @@ async def travel_planner(request_data: TravelRequest):
 
 
 @app.post("/api/travel/approve")
-async def approve_travel_plan(request_data: ApprovalRequest):
+def approve_travel_plan(request_data: ApprovalRequest, user: CurrentUser):
     try:
         if not request_data.approved and not request_data.feedback.strip():
             return JSONResponse(
@@ -116,6 +162,7 @@ async def approve_travel_plan(request_data: ApprovalRequest):
 
         result = resume_travel_agent(
             thread_id=request_data.thread_id,
+            user_id=user["id"],
             approved=request_data.approved,
             feedback=request_data.feedback,
         )
@@ -126,6 +173,9 @@ async def approve_travel_plan(request_data: ApprovalRequest):
                 **result,
             }
         )
+
+    except ConversationError:
+        raise
 
     except Exception as exc:
         print("APPROVAL ERROR:", exc)
@@ -140,6 +190,19 @@ async def approve_travel_plan(request_data: ApprovalRequest):
         )
 
 
+@app.get("/api/conversations")
+def list_conversations(user: CurrentUser):
+    return {
+        "success": True,
+        "conversations": conversation_service.list_for_user(user["id"]),
+    }
+
+
+@app.get("/api/conversations/{thread_id}")
+def get_conversation(thread_id: str, user: CurrentUser):
+    return {"success": True, **load_travel_plan(thread_id, user["id"])}
+
+
 @app.get("/health")
 async def health_check():
     return {
@@ -149,6 +212,7 @@ async def health_check():
             "supervisor_agent",
             "input_guardrail",
             "human_in_the_loop",
+            "accounts_and_history",
         ],
     }
 

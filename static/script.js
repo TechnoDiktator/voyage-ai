@@ -2,6 +2,11 @@
 let currentThreadId = null;
 let latestAnswerMarkdown = "";
 
+// Goes up when the screen shows something else, so a slow answer that arrives
+// later doesn't replace what the user is looking at now.
+let currentView = 0;
+let authMode = "login";
+
 const SPECIALISTS = [
     { id: "flight_agent", label: "Flights" },
     { id: "hotel_agent", label: "Hotels" },
@@ -47,8 +52,14 @@ function hideError() {
 }
 
 function renderMarkdown(target, markdown) {
-    if (typeof marked !== "undefined") {
-        target.innerHTML = marked.parse(markdown || "");
+    if (typeof marked !== "undefined" && typeof DOMPurify !== "undefined") {
+        // The text comes from an LLM that has read web pages, so don't trust it.
+        // Pictures are removed too: loading one could send data to its address.
+        target.innerHTML = DOMPurify.sanitize(marked.parse(markdown || ""), {
+            USE_PROFILES: { html: true },
+            FORBID_TAGS: ["img", "picture", "source", "video", "audio", "style", "form", "input", "button"],
+            FORBID_ATTR: ["style", "background"]
+        });
     } else {
         target.innerText = markdown || "";
     }
@@ -263,20 +274,169 @@ function showResult(data) {
     resultSection.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-async function postJson(url, payload) {
-    const response = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-    });
-
+async function requestJson(url, options) {
+    const response = await fetch(url, options);
     const data = await response.json();
+
+    if (response.status === 401 && !url.startsWith("/api/auth/")) {
+        showLoggedOut();
+    }
 
     if (!response.ok || !data.success) {
         throw new Error(data.error || "Something went wrong.");
     }
 
     return data;
+}
+
+function postJson(url, payload) {
+    return requestJson(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+    });
+}
+
+/* ---------- Account ---------- */
+
+function setAuthMode(mode) {
+    const signup = mode === "signup";
+    authMode = mode;
+    hideError();
+
+    $("authTitle").textContent = signup ? "Create your account" : "Log in";
+    $("authSubmit").textContent = signup ? "Sign up" : "Log in";
+    $("authSwitch").textContent = signup
+        ? "Already have an account? Log in"
+        : "New here? Create an account";
+    $("passwordHint").classList.toggle("hidden", !signup);
+    $("authPassword").autocomplete = signup ? "new-password" : "current-password";
+}
+
+function switchAuthMode() {
+    setAuthMode(authMode === "login" ? "signup" : "login");
+}
+
+function showLoggedIn(user) {
+    $("accountEmail").textContent = user.email;
+    $("authCard").classList.add("hidden");
+    $("plannerCard").classList.remove("hidden");
+    $("sidebar").classList.remove("hidden");
+    document.body.classList.add("with-sidebar");
+    loadTrips();
+}
+
+function showLoggedOut() {
+    // Leave nothing of this user on the screen for the next one.
+    startNewPlan();
+    latestAnswerMarkdown = "";
+    $("threadInfo").textContent = "";
+    $("resultBox").textContent = "";
+    $("supervisorReasoning").textContent = "";
+    $("constraintChips").innerHTML = "";
+    renderAgentOutputs({});
+    $("tripList").innerHTML = "";
+    $("accountEmail").textContent = "";
+
+    $("plannerCard").classList.add("hidden");
+    $("sidebar").classList.add("hidden");
+    document.body.classList.remove("with-sidebar");
+    $("authCard").classList.remove("hidden");
+    setAuthMode("login");
+}
+
+async function submitAuth(event) {
+    event.preventDefault();
+    hideError();
+    $("authSubmit").disabled = true;
+
+    try {
+        const data = await postJson(`/api/auth/${authMode}`, {
+            email: $("authEmail").value,
+            password: $("authPassword").value
+        });
+        $("authForm").reset();
+        showLoggedIn(data.user);
+    } catch (error) {
+        showError(error.message);
+    } finally {
+        $("authSubmit").disabled = false;
+    }
+}
+
+async function logOut() {
+    try {
+        await postJson("/api/auth/logout", {});
+        showLoggedOut();
+    } catch (error) {
+        showError(error.message);
+    }
+}
+
+/* ---------- Trip history ---------- */
+
+const TRIP_STATUS = {
+    running: "Planning...",
+    awaiting_approval: "Needs your review",
+    completed: "Done",
+    blocked: "Blocked",
+    failed: "Didn't finish"
+};
+
+function renderTrips(trips) {
+    const list = $("tripList");
+    list.innerHTML = "";
+    $("noTrips").classList.toggle("hidden", trips.length > 0);
+
+    trips.forEach((trip) => {
+        const item = document.createElement("li");
+        const button = document.createElement("button");
+        const title = document.createElement("span");
+        const note = document.createElement("small");
+
+        title.textContent = trip.title;
+        note.textContent = `${TRIP_STATUS[trip.status]} · ${new Date(trip.updated_at).toLocaleDateString()}`;
+        note.className = `trip-${trip.status}`;
+
+        button.dataset.threadId = trip.thread_id;
+        button.append(title, note);
+        button.addEventListener("click", () => openTrip(trip.thread_id));
+        item.appendChild(button);
+        list.appendChild(item);
+    });
+
+    markCurrentTrip();
+}
+
+function markCurrentTrip() {
+    $("tripList").querySelectorAll("button").forEach((button) => {
+        button.classList.toggle("current", button.dataset.threadId === currentThreadId);
+    });
+}
+
+async function loadTrips() {
+    try {
+        renderTrips((await requestJson("/api/conversations")).conversations);
+    } catch (error) {
+        showError(error.message);
+    }
+}
+
+async function openTrip(threadId) {
+    const view = ++currentView;
+    hideError();
+
+    try {
+        const data = await requestJson(`/api/conversations/${encodeURIComponent(threadId)}`);
+        if (view === currentView) {
+            showResult(data);
+            markCurrentTrip();
+        }
+    } catch (error) {
+        if (view === currentView) {
+            showError(error.message);
+        }
+    }
 }
 
 /* ---------- Actions ---------- */
@@ -291,16 +451,22 @@ async function sendMessage() {
         return;
     }
 
+    const view = ++currentView;
     setLoading(true);
 
     try {
         // Each request starts a fresh thread so it never collides with a run paused for approval.
         const data = await postJson("/api/travel", { message: message });
-        showResult(data);
+        if (view === currentView) {
+            showResult(data);
+        }
     } catch (error) {
-        showError(error.message);
+        if (view === currentView) {
+            showError(error.message);
+        }
     } finally {
         setLoading(false);
+        refreshTrips();
     }
 }
 
@@ -320,6 +486,7 @@ async function submitApproval(approved) {
         return;
     }
 
+    const view = ++currentView;
     setApprovalBusy(true);
     const activeBtn = approved ? $("approveBtn") : $("reviseBtn");
     const oldText = activeBtn.textContent;
@@ -331,16 +498,31 @@ async function submitApproval(approved) {
             approved: approved,
             feedback: feedback
         });
-        showResult(data);
+        if (view === currentView) {
+            showResult(data);
+        }
     } catch (error) {
-        showError(error.message);
-        setApprovalBusy(false);
-        activeBtn.textContent = oldText;
+        if (view === currentView) {
+            showError(error.message);
+            setApprovalBusy(false);
+            activeBtn.textContent = oldText;
+        }
+    } finally {
+        refreshTrips();
+    }
+}
+
+// Skipped after a logout, when there's no list to refresh.
+function refreshTrips() {
+    if (!$("sidebar").classList.contains("hidden")) {
+        loadTrips();
     }
 }
 
 function startNewPlan() {
+    currentView += 1;
     currentThreadId = null;
+    markCurrentTrip();
     latestAnswerMarkdown = "";
     hideError();
 
@@ -429,3 +611,9 @@ document.addEventListener("keydown", function (event) {
         sendMessage();
     }
 });
+
+$("authForm").addEventListener("submit", submitAuth);
+
+requestJson("/api/auth/me")
+    .then((data) => showLoggedIn(data.user))
+    .catch(showLoggedOut);

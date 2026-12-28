@@ -779,3 +779,159 @@ footer {
         padding: 20px;
     }
 }
+
+/* ---------- Accounts and trip history ---------- */
+
+.auth-card {
+    width: min(440px, 100%);
+    margin: 0 auto;
+}
+
+.auth-card h2 {
+    margin-bottom: 8px;
+}
+
+.auth-card p,
+.auth-card small,
+.sidebar-empty {
+    color: var(--muted);
+}
+
+.auth-card form {
+    display: grid;
+    gap: 8px;
+    margin: 20px 0 14px;
+}
+
+.auth-card label {
+    font-weight: 600;
+}
+
+.auth-card input {
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: #ffffff;
+    color: var(--ink);
+    font: inherit;
+}
+
+.auth-card form button {
+    margin-top: 10px;
+}
+
+.link-btn {
+    border: none;
+    background: none;
+    color: #a95f78;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: 270px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 24px 16px 16px;
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+}
+
+.sidebar.hidden {
+    display: none;
+}
+
+.sidebar h2 {
+    font-size: 1rem;
+}
+
+.trip-list {
+    flex: 1;
+    overflow-y: auto;
+    list-style: none;
+}
+
+.trip-list button {
+    display: block;
+    width: 100%;
+    padding: 10px 12px;
+    border: none;
+    border-radius: 12px;
+    background: none;
+    color: var(--ink);
+    font: inherit;
+    font-size: 0.92rem;
+    text-align: left;
+    cursor: pointer;
+}
+
+.trip-list button:hover,
+.trip-list button.current {
+    background: #fbeef1;
+}
+
+.trip-list span {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.trip-list small {
+    color: var(--muted);
+}
+
+.trip-list .trip-awaiting_approval {
+    color: #a95f78;
+    font-weight: 600;
+}
+
+.account {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    font-size: 0.85rem;
+}
+
+.account span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.account button {
+    flex-shrink: 0;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: #ffffff;
+    color: var(--ink);
+    cursor: pointer;
+}
+
+.with-sidebar {
+    padding-left: 270px;
+}
+
+@media (max-width: 900px) {
+    .sidebar {
+        position: static;
+        width: auto;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+    }
+
+    .trip-list {
+        max-height: 180px;
+    }
+
+    .with-sidebar {
+        padding-left: 0;
+    }
+}
